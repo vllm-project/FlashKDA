@@ -178,9 +178,9 @@ def torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound, initial
     N = len(cu_seqlens) - 1
 
     if initial_state is not None:
-        # The kernel narrows an fp32 initial state to bf16 on load, then
-        # accumulates in fp32.
-        work_state = initial_state.to(torch.bfloat16).to(torch.float32)
+        # The kernel accumulates the state in fp32. An fp32 initial state is
+        # loaded exactly; a bf16 one widens exactly.
+        work_state = initial_state.to(torch.float32).clone()
     else:
         work_state = torch.zeros(N, H, D, D, dtype=torch.float32, device=device)
 
@@ -244,9 +244,9 @@ def torch_ref(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound, initial
                 out[t0:t0 + actual_len, h] = _out[:actual_len]
 
     if final_state is not None:
-        # The kernel stores the state through its bf16 shared-memory tile.
-        final_bf16 = work_state.to(torch.bfloat16)
+        # An fp32 final state is stored exactly, so a call resumed from it
+        # continues bit for bit; a bf16 final state is rounded once.
         if state_fp32:
-            final_state.copy_(final_bf16.to(torch.float32))
+            final_state.copy_(work_state)
         else:
-            final_state.copy_(final_bf16)
+            final_state.copy_(work_state.to(torch.bfloat16))
