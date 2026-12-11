@@ -238,6 +238,14 @@ _flash_kda_fwd_recurrence(
     static_assert(kFullWidthThreads || NumThreads == kComputeThreads + 2 * kWarpSize,
                   "K2 runs one math warpgroup plus load/store warps");
     constexpr bool kSpillAfterUpdate = FLASHKDA_K2_SPILL_AFTER_UPDATE;
+    // An fp32 state moves between global memory and the fp32 register
+    // accumulators through state_fp32_buf without passing through bf16, so a
+    // call resumed from final_state or a checkpoint reproduces the tiles of a
+    // single longer call bit for bit. state_fp32_buf aliases the pipeline
+    // buffers; these barriers order its use against the load and store warps.
+    constexpr uint32_t kStateInReadBarrier = 1;    // math warps -> load warp
+    constexpr uint32_t kStateOutFreeBarrier = 2;   // store warp -> math warps
+    constexpr uint32_t kStateOutReadyBarrier = 3;  // math warps -> store warp
     constexpr uint32_t kProducerRegs = kSpillAfterUpdate ? 32 : 40;
     constexpr uint32_t kMathRegs = kSpillAfterUpdate ? 224 : 216;
     static_assert(kComputeThreads * (kProducerRegs + kMathRegs) <=
@@ -362,14 +370,7 @@ _flash_kda_fwd_recurrence(
             }
             shared_storage.state_acc_tma_barrier.wait(0);
         }
-        __syncthreads();
-
-        // All threads: convert fp32 -> bf16 with layout transformation
-        smem_cvt_fp32_to_bf16<FP32StateSmemLayout, StateSmemLayout, VD, D, NumThreads>(
-            reinterpret_cast<float*>(shared_storage.state_fp32_buf),
-            shared_storage.state_acc.begin(),
-            threadIdx.x);
-        cutlass::arch::fence_view_async_shared();
+        // The math warps read the fp32 state straight into their accumulators.
         __syncthreads();
     } else {
         // No state in: zero-initialize state_acc
@@ -390,6 +391,14 @@ _flash_kda_fwd_recurrence(
     if constexpr (kRegRealloc) {
         if (warp_id >= kComputeThreads / kWarpSize) {
             cutlass::arch::warpgroup_reg_dealloc<kProducerRegs>();
+        }
+    }
+
+    // The first pipeline loads overwrite state_fp32_buf.
+    if constexpr (StateFP32) {
+        if (has_state_in && warp_role == WarpRole::LOAD_QKG) {
+            cutlass::arch::NamedBarrier(kComputeThreads + kWarpSize, kStateInReadBarrier)
+                .arrive_and_wait();
         }
     }
 
@@ -515,6 +524,36 @@ _flash_kda_fwd_recurrence(
             checkpoint_offset = checkpoint_offsets[seq_idx];
         }
 
+        // Visits every element of this thread's state accumulators with its
+        // (value row, key column) coordinate in the [VD, D] state tile.
+        Tensor resident_coord = resident_thr_mma.partition_C(
+            make_identity_tensor(make_shape(Int<16>{}, Int<16>{})));
+        auto for_each_state_element = [&](auto&& visit) {
+            #pragma unroll
+            for (int m = 0; m < kResidentStateRowBlocks; ++m) {
+                #pragma unroll
+                for (int bi = 0; bi < kValueBlocksPerWarp; ++bi) {
+                    #pragma unroll
+                    for (int i = 0; i < size(resident_state[bi][m]); ++i) {
+                        const int row = (resident_warp_id * kValueBlocksPerWarp + bi) * 16 +
+                                        get<1>(resident_coord(i));
+                        const int col = m * 16 + get<0>(resident_coord(i));
+                        visit(resident_state[bi][m](i), row, col);
+                    }
+                }
+            }
+        };
+        Tensor s_fp32 = make_tensor(
+            make_smem_ptr(reinterpret_cast<float*>(shared_storage.state_fp32_buf)),
+            typename Layouts::FP32StateSmemLayout{});
+
+        if (StateFP32 && has_state_in) {
+            for_each_state_element([&](float& state, int row, int col) {
+                state = s_fp32(row, col);
+            });
+            cutlass::arch::fence_view_async_shared();
+            cutlass::arch::NamedBarrier(kComputeThreads + kWarpSize, kStateInReadBarrier).arrive();
+        } else {
         #pragma unroll
         for (int m = 0; m < kResidentStateRowBlocks; ++m) {
             #pragma unroll
@@ -530,6 +569,7 @@ _flash_kda_fwd_recurrence(
                     resident_thr_load_c.retile_D(state_bf16));
                 cute::transform(state_bf16, resident_state[bi][m], ToF32{});
             }
+        }
         }
 
         for (int t = 0; t < t_tiles; ++t) {
@@ -554,6 +594,9 @@ _flash_kda_fwd_recurrence(
             if constexpr (HasCheckpoint) {
                 export_checkpoint = checkpoint_offset == (t + 1) * CHUNK;
             }
+            // Only a bf16 state is exported through the bf16 state_acc tile.
+            const bool spill_bf16_state =
+                !StateFP32 && ((has_state_out && t + 1 == t_tiles) || export_checkpoint);
 
             // Fused MMA: v_sub, v_beta, U=INV@v, out=q@s, out+=Mqk@U, s_acc_update
             // Each warp handles VD / 4 value columns in 16-column blocks.
@@ -837,7 +880,7 @@ _flash_kda_fwd_recurrence(
                     // The store warp observes the last output-stage commit only
                     // after these writes and the following shared-memory fence.
                     if constexpr (!kSpillAfterUpdate) {
-                        if ((has_state_out && t + 1 == t_tiles) || export_checkpoint) {
+                        if (spill_bf16_state) {
                             Tensor s_block = local_tile(
                                 s_acc_T,
                                 make_shape(Int<16>{}, Int<16>{}),
@@ -848,7 +891,7 @@ _flash_kda_fwd_recurrence(
                     }
                 }
             }
-            if (kSpillAfterUpdate && ((has_state_out && t + 1 == t_tiles) || export_checkpoint)) {
+            if (kSpillAfterUpdate && spill_bf16_state) {
                 #pragma unroll
                 for (int m = 0; m < S_M_BLOCKS; ++m) {
                     #pragma unroll
@@ -863,7 +906,15 @@ _flash_kda_fwd_recurrence(
                 }
             }
             }
-            if constexpr (HasCheckpoint) {
+            if constexpr (HasCheckpoint && StateFP32) {
+                if (export_checkpoint) {
+                    float* checkpoint_tile = checkpoint_state_ptr +
+                        (int64_t(seq_idx * H + head_idx) * D + v_idx * VD) * D;
+                    for_each_state_element([&](float state, int row, int col) {
+                        checkpoint_tile[row * D + col] = state;
+                    });
+                }
+            } else if constexpr (HasCheckpoint) {
                 if (export_checkpoint) {
                     cutlass::arch::NamedBarrier checkpoint_barrier(kComputeThreads, 0);
                     checkpoint_barrier.arrive_and_wait();
@@ -887,6 +938,18 @@ _flash_kda_fwd_recurrence(
             load_pipeline.consumer_release(load_read);
             ++load_read;
             ++out_write;
+        }
+
+        if (StateFP32 && has_state_out) {
+            // Wait until the store warp has drained the output stages that
+            // state_fp32_buf aliases, then hand it the fp32 final state.
+            cutlass::arch::NamedBarrier(kComputeThreads + kWarpSize, kStateOutFreeBarrier)
+                .arrive_and_wait();
+            for_each_state_element([&](float state, int row, int col) {
+                s_fp32(row, col) = state;
+            });
+            cutlass::arch::fence_view_async_shared();
+            cutlass::arch::NamedBarrier(kComputeThreads + kWarpSize, kStateOutReadyBarrier).arrive();
         }
     }
 
@@ -957,40 +1020,31 @@ _flash_kda_fwd_recurrence(
                 tma_store_wait<0>();
             }
         }
-    }
 
-    if (has_state_out && StateFP32) {
-        // FP32 state: all threads sync, convert bf16->fp32, then STORE warp does TMA
-        using FP32StateSmemLayout = typename Layouts::FP32StateSmemLayout;
-        using TMAFP32StateSmemLayout = typename Layouts::TMAFP32StateSmemLayout;
+        if (has_state_out && StateFP32) {
+            using TMAFP32StateSmemLayout = typename Layouts::TMAFP32StateSmemLayout;
 
-        __syncthreads();  // all warps sync — pipeline smem now free
+            cutlass::arch::NamedBarrier(kComputeThreads + kWarpSize, kStateOutFreeBarrier).arrive();
+            cutlass::arch::NamedBarrier(kComputeThreads + kWarpSize, kStateOutReadyBarrier)
+                .arrive_and_wait();
+            if (lane_predicate) {
+                Tensor g_final = tma_store_final_state.get_tma_tensor(make_shape(N * H, D, D));
+                auto state_off = g_final.layout()(seq_idx * H + head_idx, v_idx * VD, 0);
+                Tensor g_final_tile = make_tensor(g_final.data() + state_off,
+                    make_layout(make_shape(Int<1>{}, Int<VD>{}, Int<D>{}), stride(g_final.layout())));
+                Tensor s_fp32_tma = make_tensor(
+                    make_smem_ptr(reinterpret_cast<float*>(shared_storage.state_fp32_buf)),
+                    TMAFP32StateSmemLayout{});
 
-        smem_cvt_bf16_to_fp32<StateSmemLayout, FP32StateSmemLayout, VD, D, NumThreads>(
-            shared_storage.state_acc.begin(),
-            reinterpret_cast<float*>(shared_storage.state_fp32_buf),
-            threadIdx.x);
-        cutlass::arch::fence_view_async_shared();  // generic-proxy writes -> visible to async proxy (TMA)
-        __syncthreads();  // conversion complete
-
-        if (warp_role == WarpRole::STORE && lane_predicate) {
-            Tensor g_final = tma_store_final_state.get_tma_tensor(make_shape(N * H, D, D));
-            auto state_off = g_final.layout()(seq_idx * H + head_idx, v_idx * VD, 0);
-            Tensor g_final_tile = make_tensor(g_final.data() + state_off,
-                make_layout(make_shape(Int<1>{}, Int<VD>{}, Int<D>{}), stride(g_final.layout())));
-            Tensor s_fp32 = make_tensor(
-                make_smem_ptr(reinterpret_cast<float*>(shared_storage.state_fp32_buf)),
-                TMAFP32StateSmemLayout{});
-
-            auto cta_tma_store_state = tma_store_final_state.get_slice(Int<0>{});
-            cute::copy(
-                tma_store_final_state,
-                cta_tma_store_state.partition_S(s_fp32),
-                cta_tma_store_state.partition_D(g_final_tile)
-            );
-            tma_store_arrive();
-            tma_store_wait<0>();
+                auto cta_tma_store_state = tma_store_final_state.get_slice(Int<0>{});
+                cute::copy(
+                    tma_store_final_state,
+                    cta_tma_store_state.partition_S(s_fp32_tma),
+                    cta_tma_store_state.partition_D(g_final_tile)
+                );
+                tma_store_arrive();
+                tma_store_wait<0>();
+            }
         }
     }
-
 }
