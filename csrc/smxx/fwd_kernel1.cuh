@@ -86,7 +86,8 @@ template <
     class TmaLoadDtBias,
     int CHUNK,
     int D,
-    int NumThreads
+    int NumThreads,
+    FlashKdaGateMode GateMode
 >
 __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     CUTE_GRID_CONSTANT TmaLoadQ const tma_load_q,
@@ -101,6 +102,8 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     int32_t const* cu_seqlens,
     int total_tiles,
     float const* A_log_ptr,
+    float const* dt_bias_ptr,
+    cutlass::bfloat16_t const* g_raw_ptr,
     float gate_scale,
     cutlass::bfloat16_t* ws_kd,
     cutlass::bfloat16_t* ws_qd,
@@ -292,8 +295,12 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
             float g_val;
             if (row < actual_len) {
                 g_val = bf16_to_f32(g_bf16_smem[row * D + col]) + dt;
-                g_val = shared_storage.a_log_exp * g_val;
-                g_val = gate_scale * sigmoid_tanh_approx_f32(g_val);
+                if constexpr (GateMode == FlashKdaGateMode::Softplus) {
+                    g_val = -shared_storage.a_log_exp * softplus_f32(g_val) * 1.4426950408889634f;
+                } else {
+                    g_val = shared_storage.a_log_exp * g_val;
+                    g_val = gate_scale * sigmoid_tanh_approx_f32(g_val);
+                }
             } else {
                 g_val = 0.0f;
             }
@@ -313,12 +320,34 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     Tensor k_inv = make_tensor(make_smem_ptr(shared_storage.k_inv.begin()), MMALayout{});
     Tensor g_total = make_tensor(make_smem_ptr(shared_storage.g_total.begin()), GTotalLayout{});
 
-    // exp_g_total: compute exp(g_total) in smem before decay_apply
-    if (compute_tid < 128) {
+    bool direct_pairwise = false;
+    bool prefix_difference = false;
+    if constexpr (GateMode == FlashKdaGateMode::Softplus) {
+        bool extreme_prefix = false;
+        for (int col = 0; col < D; ++col) {
+            direct_pairwise |= g_total(col) <= -120.0f;
+            extreme_prefix |= g_total(col) <= -1.0e6f;
+        }
+        prefix_difference = direct_pairwise && !extreme_prefix;
+        __syncthreads();
+    }
+
+    auto direct_token_log2 = [&](int row, int col) {
+        int64_t global_row = bos + local_t * CHUNK + row;
+        int64_t offset = (global_row * H + head_idx) * D + col;
+        float raw = bf16_to_f32(g_raw_ptr[offset]) + dt_bias_ptr[head_idx * D + col];
+        return -shared_storage.a_log_exp * softplus_f32(raw) * 1.4426950408889634f;
+    };
+
+    if (!direct_pairwise && compute_tid < 128) {
         float x = g_total(compute_tid);
         g_total(compute_tid) = ex2_approx_ftz_f32(x);
     }
     __syncthreads();
+
+    constexpr int kPairwiseCells = (CHUNK * CHUNK + NumThreads - 1) / NumThreads;
+    float pairwise_l[kPairwiseCells] = {};
+    float pairwise_mqk[kPairwiseCells] = {};
 
 // decay_apply
     if (compute_tid < 256) {
@@ -392,6 +421,56 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
             }
         }
 
+        if (direct_pairwise) {
+            #pragma unroll
+            for (int cell = 0; cell < kPairwiseCells; ++cell) {
+                int matrix_idx = compute_tid + cell * NumThreads;
+                int row = matrix_idx / CHUNK;
+                int col = matrix_idx % CHUNK;
+                if (row >= col && row < actual_len) {
+                    float q_norm = shared_storage.q_norm_inv.begin()[row];
+                    float k_norm_i = shared_storage.k_norm_inv.begin()[row];
+                    float k_norm_j = shared_storage.k_norm_inv.begin()[col];
+                    if (prefix_difference) {
+                        using BF16x4 = cutlass::AlignedArray<BF16, 4, 8>;
+                        #pragma unroll
+                        for (int d = 0; d < D; d += 4) {
+                            float4 g_row = *reinterpret_cast<float4 const*>(&g_tile(row, d));
+                            float4 g_col = *reinterpret_cast<float4 const*>(&g_tile(col, d));
+                            BF16x4 k_j_pack = *reinterpret_cast<BF16x4 const*>(&k_tile(col, d));
+                            BF16x4 k_i_pack = *reinterpret_cast<BF16x4 const*>(&k_tile(row, d));
+                            BF16x4 q_i_pack = *reinterpret_cast<BF16x4 const*>(&q_tile(row, d));
+                            float g_row_values[4] = {g_row.x, g_row.y, g_row.z, g_row.w};
+                            float g_col_values[4] = {g_col.x, g_col.y, g_col.z, g_col.w};
+                            #pragma unroll
+                            for (int v = 0; v < 4; ++v) {
+                                float decay = ex2_approx_ftz_f32(g_row_values[v] - g_col_values[v]);
+                                float k_j = bf16_to_f32(k_j_pack[v]) * k_norm_j;
+                                float k_i = bf16_to_f32(k_i_pack[v]) * k_norm_i;
+                                float q_i = bf16_to_f32(q_i_pack[v]) * q_norm;
+                                pairwise_l[cell] = fmaf(k_i * k_j, decay, pairwise_l[cell]);
+                                pairwise_mqk[cell] = fmaf(q_i * scale * k_j, decay, pairwise_mqk[cell]);
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int d = 0; d < D; ++d) {
+                            float k_j = bf16_to_f32(k_tile(col, d)) * k_norm_j;
+                            float decay = 1.0f;
+                            #pragma unroll 1
+                            for (int j = col + 1; j <= row; ++j) {
+                                decay *= ex2_approx_ftz_f32(direct_token_log2(j, d));
+                            }
+                            float k_i = bf16_to_f32(k_tile(row, d)) * k_norm_i;
+                            float q_i = bf16_to_f32(q_tile(row, d)) * q_norm;
+                            pairwise_l[cell] = fmaf(k_i * k_j, decay, pairwise_l[cell]);
+                            pairwise_mqk[cell] = fmaf(q_i * scale * k_j, decay, pairwise_mqk[cell]);
+                        }
+                    }
+                }
+            }
+        }
+
         // Sync before writing to union'd smem (q/k/g → k_decayed/q_decayed/k_inv)
         // All virtual-warp inputs must be resident before any union'd output
         // writes.
@@ -432,15 +511,31 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
                     BF16 q = BF16(bf16_to_f32(reg_q[pass][tile_idx][v]) * q_inv);
                     BF16 k = row_valid ? BF16(bf16_to_f32(reg_k[pass][tile_idx][v]) * k_inv_scale) : BF16(0);
                     BF16 exp_cumsum = BF16(ex2_approx_ftz_f32(g));
-                    BF16 inv_cumsum = BF16(ex2_approx_ftz_f32(-g));
                     r_qd(0, v) = q * exp_cumsum * BF16(scale);
                     r_kd(0, v) = k * exp_cumsum;
-                    r_ki(0, v) = k * inv_cumsum;
-                    r_kr(0, v) = k * inv_cumsum * BF16(reg_gt[pass][tile_idx][v]);
+                    if (direct_pairwise) {
+                        int col = col_base + t * 2 + v;
+                        float suffix = 1.0f;
+                        if (prefix_difference) {
+                            suffix = ex2_approx_ftz_f32(g_total(col) - g_tile(row, col));
+                        } else {
+                            #pragma unroll 1
+                            for (int j = row + 1; j < actual_len; ++j) {
+                                suffix *= ex2_approx_ftz_f32(direct_token_log2(j, col));
+                            }
+                        }
+                        r_kr(0, v) = BF16(bf16_to_f32(k) * suffix);
+                    } else {
+                        BF16 inv_cumsum = BF16(ex2_approx_ftz_f32(-g));
+                        r_ki(0, v) = k * inv_cumsum;
+                        r_kr(0, v) = k * inv_cumsum * BF16(reg_gt[pass][tile_idx][v]);
+                    }
                 }
                 cute::copy(AutoVectorizingCopy{}, r_qd, s_qd);
                 cute::copy(AutoVectorizingCopy{}, r_kd, s_kd);
-                cute::copy(AutoVectorizingCopy{}, r_ki, s_ki);
+                if (!direct_pairwise) {
+                    cute::copy(AutoVectorizingCopy{}, r_ki, s_ki);
+                }
                 cute::copy(AutoVectorizingCopy{}, r_kr, s_kr);
                 }
             }
@@ -452,10 +547,24 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     Tensor Mqk = make_tensor(make_smem_ptr(shared_storage.Mqk.begin()), LMLayout{});
 
 // L_Mqk
-    if (compute_tid < 32) {
-        mma_m16n16_bf16bf16fp32_1warp(k_decayed, k_inv, L_fp32, compute_tid);
-    } else if (compute_tid >= 32 && compute_tid < 64) {
-        mma_m16n16_bf16bf16bf16_1warp(q_decayed, k_inv, Mqk, compute_tid - 32);
+    if (direct_pairwise) {
+        #pragma unroll
+        for (int cell = 0; cell < kPairwiseCells; ++cell) {
+            int matrix_idx = compute_tid + cell * NumThreads;
+            int row = matrix_idx / CHUNK;
+            int col = matrix_idx % CHUNK;
+            L_fp32(row, col) = pairwise_l[cell];
+            Mqk(row, col) = BF16(pairwise_mqk[cell]);
+        }
+        if (compute_tid < 128) {
+            g_total(compute_tid) = ex2_approx_ftz_f32(g_total(compute_tid));
+        }
+    } else {
+        if (compute_tid < 32) {
+            mma_m16n16_bf16bf16fp32_1warp(k_decayed, k_inv, L_fp32, compute_tid);
+        } else if (compute_tid >= 32 && compute_tid < 64) {
+            mma_m16n16_bf16bf16bf16_1warp(q_decayed, k_inv, Mqk, compute_tid - 32);
+        }
     }
     __syncthreads();
 

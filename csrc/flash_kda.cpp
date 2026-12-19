@@ -41,7 +41,7 @@ void fwd(
     const Tensor& workspace,
     const Tensor& A_log,
     const Tensor& dt_bias,
-    double lower_bound,
+    std::optional<double> lower_bound,
     const Tensor& cu_seqlens,
     std::optional<Tensor> initial_state,
     std::optional<Tensor> final_state,
@@ -164,7 +164,12 @@ void fwd(
     auto out_ptr = reinterpret_cast<cutlass::bfloat16_t*>(out.mutable_data_ptr());
     auto A_log_ptr = reinterpret_cast<float const*>(A_log.const_data_ptr());
     auto dt_bias_ptr = reinterpret_cast<float const*>(dt_bias.const_data_ptr());
-    float gate_scale = float(lower_bound * 1.4426950408889634);
+    float gate_scale = lower_bound.has_value()
+        ? float(lower_bound.value() * 1.4426950408889634)
+        : 0.0f;
+    FlashKdaGateMode gate_mode = lower_bound.has_value()
+        ? FlashKdaGateMode::Bounded
+        : FlashKdaGateMode::Softplus;
 
     // Transpose beta: [B, T, H] -> [H, B*T] in one materialization.
     Tensor beta_bht = torch::stable::transpose(beta, 1, 2);
@@ -247,7 +252,7 @@ void fwd(
             checkpoint_state_raw, typed_checkpoint_offsets, out_ptr, \
             workspace_ptr, total_tiles, \
             int(T_total), int(H), int(N_val), q_stride, k_stride, v_stride, \
-            cu_seqlens_dev, A_log_ptr, dt_bias_ptr, gate_scale, num_sms, stream)
+            cu_seqlens_dev, A_log_ptr, dt_bias_ptr, gate_scale, gate_mode, num_sms, stream)
 
     if (has_checkpoint) {
         if (state_fp32) {
