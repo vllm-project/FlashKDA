@@ -74,6 +74,7 @@ bash tests/test.sh
 ```
 
 - `tests/test_fwd.py` — correctness tests (exact match against the torch reference; compared with `flash-linear-attention`)
+- `tests/test_softplus.py` — Kimi Linear softplus-gate tests against an independent FP64 recurrence, including varlen, FP32 state, checkpoints, steep decay, and prefix cancellation
 - `tests/test_vsplit.py` — bitwise coverage for the experimental V-split K2 path
 
 
@@ -100,12 +101,15 @@ flash_kda.fwd(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound,
 | `out` | bf16 | `[1, T, H, V]` | Output tensor |
 | `A_log` | fp32 | `[H]` | Log-gate parameter |
 | `dt_bias` | fp32 | `[H, K]` | Gate bias |
-| `lower_bound` | float | scalar | Gate lower bound (range from -5.0 to 0) |
+| `lower_bound` | float or None | scalar | Numeric gate lower bound for bounded mode (range from -5.0 to 0); `None` selects Kimi Linear softplus mode |
 | `cu_seqlens` | int32 | `[N+1]` | Cumulative sequence lengths for packed variable-length batching |
 | `initial_state` | bf16/fp32/None | `[N, H, V, K]` | (optional) Initial recurrent state |
 | `final_state` | bf16/fp32/None | `[N, H, V, K]` | (optional, output) Final recurrent state |
 | `workspace` | uint8/None | `[workspace_size]` | (optional) Reusable workspace; allocated automatically when omitted |
+| `checkpoint_state` | bf16/fp32/None | `[N, H, V, K]` | (optional, output) Intermediate recurrent checkpoint; requires `checkpoint_offsets` |
+| `checkpoint_offsets` | int32/None | `[N]` | (optional) 16-token-aligned checkpoint offset within each sequence; required with `checkpoint_state` |
 
+- With `lower_bound=None`, the gate is computed as `-exp(A_log) * softplus(g + dt_bias)`. A numeric lower bound keeps the existing bounded-gate semantics.
 - Currently requires `K = V = 128` and `B = 1` (packed varlen, where `T` is the total length across all `N` sequences).
 - `initial_state` / `final_state` accept `None` (stateless), bf16, or fp32 tensors of shape `[N, H, V, K]`. When both are provided, their dtypes must match.
 - K2 automatically splits the value dimension into two `V=64` CTAs when

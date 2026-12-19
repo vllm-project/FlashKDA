@@ -22,6 +22,8 @@ def fwd(
     initial_state=None,
     final_state=None,
     workspace=None,
+    checkpoint_state=None,
+    checkpoint_offsets=None,
 ):
     """FlashKDA forward (Flash Kimi Delta Attention).
 
@@ -37,7 +39,8 @@ def fwd(
             in place.
         A_log (torch.Tensor): Log-gate parameter, fp32, shape ``[H]``.
         dt_bias (torch.Tensor): Gate bias, fp32, shape ``[H, K]``.
-        lower_bound (float): Gate lower bound, expected in ``[-5.0, 0]``.
+        lower_bound (float | None): Numeric gate lower bound for bounded mode,
+            or ``None`` for Kimi Linear's softplus-gate mode.
         cu_seqlens (torch.Tensor): Cumulative sequence lengths, int32,
             shape ``[N+1]``.
         initial_state (torch.Tensor, optional): Initial recurrent state, bf16
@@ -46,6 +49,10 @@ def fwd(
             recurrent state, shape ``[N, H, V, K]``.
         workspace (torch.Tensor, optional): Reusable uint8 workspace. Allocated
             automatically when omitted.
+        checkpoint_state (torch.Tensor, optional): Output buffer for an
+            intermediate recurrent checkpoint, shape ``[N, H, V, K]``.
+        checkpoint_offsets (torch.Tensor, optional): Int32 checkpoint offset
+            per sequence, shape ``[N]``. Required with ``checkpoint_state``.
     Notes:
         * Currently requires ``K = V = 128`` and ``B = 1`` (packed varlen).
         * Q/K/V may have a padded token stride, with contiguous H/D rows and
@@ -76,4 +83,6 @@ def fwd(
         cu_seqlens,
         initial_state=initial_state,
         final_state=final_state,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=checkpoint_offsets,
     )

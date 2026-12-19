@@ -6,6 +6,7 @@
 #include <cutlass/bfloat16.h>
 
 enum class FlashKdaStateDtype { BF16, FP32 };
+enum class FlashKdaGateMode { Bounded, Softplus };
 
 // Token strides are in elements; zero selects the dense H*D layout.
 // Non-null initial_state_ptr / final_state_ptr enables state load / store.
@@ -37,6 +38,7 @@ void launch_fwd(
     float const* A_log_ptr,
     float const* dt_bias_ptr,
     float gate_scale,
+    FlashKdaGateMode gate_mode,
     int num_sms,
     cudaStream_t stream
 );
@@ -63,6 +65,7 @@ void launch_prepare(
     float const* A_log_ptr,
     float const* dt_bias_ptr,
     float gate_scale,
+    FlashKdaGateMode gate_mode,
     cudaStream_t stream
 );
 

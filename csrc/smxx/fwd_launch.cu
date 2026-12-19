@@ -37,6 +37,7 @@ static void launch_kernels(
     float const* A_log_ptr,
     float const* dt_bias_ptr,
     float gate_scale,
+    FlashKdaGateMode gate_mode,
     int num_sms,
     cudaStream_t stream
 ) {
@@ -156,12 +157,21 @@ static void launch_kernels(
         using SharedStorageK1T = SharedStorageK1<K1L>;
         int smem_size_k1 = sizeof(SharedStorageK1T);
 
-        auto kernel1 = _flash_kda_fwd_prepare<
+        auto kernel1_bounded = _flash_kda_fwd_prepare<
             decltype(tma_load_q), decltype(tma_load_k),
             decltype(tma_load_beta),
             decltype(tma_load_g), decltype(tma_load_dt_bias),
-            CHUNK, D, kK1Threads
+            CHUNK, D, kK1Threads, FlashKdaGateMode::Bounded
         >;
+        auto kernel1_softplus = _flash_kda_fwd_prepare<
+            decltype(tma_load_q), decltype(tma_load_k),
+            decltype(tma_load_beta),
+            decltype(tma_load_g), decltype(tma_load_dt_bias),
+            CHUNK, D, kK1Threads, FlashKdaGateMode::Softplus
+        >;
+        auto kernel1 = gate_mode == FlashKdaGateMode::Softplus
+            ? kernel1_softplus
+            : kernel1_bounded;
 
         cudaFuncSetAttribute(kernel1, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_k1);
 
@@ -172,7 +182,7 @@ static void launch_kernels(
             tma_load_q, tma_load_k, tma_load_beta,
             tma_load_g, tma_load_dt_bias,
             scale, T_total, H, N, cu_seqlens_ptr, total_tiles,
-            A_log_ptr, gate_scale,
+            A_log_ptr, dt_bias_ptr, g_bf16_ptr, gate_scale,
             ws_kd, ws_qd, ws_kr, ws_gt, ws_inv, ws_mqk
         );
     }
@@ -319,6 +329,7 @@ void launch_fwd(
     float const* A_log_ptr,
     float const* dt_bias_ptr,
     float gate_scale,
+    FlashKdaGateMode gate_mode,
     int num_sms,
     cudaStream_t stream
 ) {
@@ -327,7 +338,7 @@ void launch_fwd(
         final_state_ptr, checkpoint_state_ptr, checkpoint_offsets_ptr, out_ptr,
         workspace_ptr, total_tiles, T_total, H, N,
         q_token_stride, k_token_stride, v_token_stride, cu_seqlens_ptr, A_log_ptr,
-        dt_bias_ptr, gate_scale, num_sms, stream);
+        dt_bias_ptr, gate_scale, gate_mode, num_sms, stream);
 }
 
 // ==================== launch_prepare ====================
@@ -349,13 +360,14 @@ void launch_prepare(
     float const* A_log_ptr,
     float const* dt_bias_ptr,
     float gate_scale,
+    FlashKdaGateMode gate_mode,
     cudaStream_t stream
 ) {
     launch_kernels<true, false, D, false, false>(
         q_ptr, k_ptr, nullptr, g_bf16_ptr, beta_ptr, nullptr, scale, nullptr,
         nullptr, nullptr, nullptr, workspace_ptr, total_tiles, T_total, H, N,
         q_token_stride, k_token_stride, 0, cu_seqlens_ptr, A_log_ptr, dt_bias_ptr,
-        gate_scale, 0, stream);
+        gate_scale, gate_mode, 0, stream);
 }
 
 // ==================== launch_recurrence ====================
@@ -385,7 +397,7 @@ void launch_recurrence(
         nullptr, nullptr, v_ptr, nullptr, beta_ptr, initial_state_ptr, 0.0f,
         final_state_ptr, checkpoint_state_ptr, checkpoint_offsets_ptr, out_ptr,
         workspace_ptr, total_tiles, T_total, H, N, 0, 0, v_token_stride,
-        cu_seqlens_ptr, nullptr, nullptr, 0.0f, num_sms, stream);
+        cu_seqlens_ptr, nullptr, nullptr, 0.0f, FlashKdaGateMode::Bounded, num_sms, stream);
 }
 
 // Explicit instantiations: 1 K1 + 8 K2 ({256t, 192t} x {BF16, FP32} x {CKPT=0, 1})
@@ -396,7 +408,7 @@ void launch_recurrence(
         cutlass::bfloat16_t const*, void const*, float, void*, \
         void*, int32_t const*, cutlass::bfloat16_t*, void*, \
         int, int, int, int, int64_t, int64_t, int64_t, \
-        int32_t const*, float const*, float const*, float, int, \
+        int32_t const*, float const*, float const*, float, FlashKdaGateMode, int, \
         cudaStream_t);
 
 #define INSTANTIATE_LAUNCH_RECURRENCE(D, STATE_T, CKPT) \
@@ -419,4 +431,4 @@ template void launch_prepare<128>(
     cutlass::bfloat16_t const*, cutlass::bfloat16_t const*,
     cutlass::bfloat16_t const*, cutlass::bfloat16_t const*, float,
     void*, int, int, int, int, int64_t, int64_t,
-    int32_t const*, float const*, float const*, float, cudaStream_t);
+    int32_t const*, float const*, float const*, float, FlashKdaGateMode, cudaStream_t);

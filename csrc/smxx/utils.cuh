@@ -52,6 +52,10 @@ __device__ __forceinline__ float sigmoid_tanh_approx_f32(float x) {
     return th * 0.5f + 0.5f;
 }
 
+__device__ __forceinline__ float softplus_f32(float x) {
+    return x > 0.0f ? x + log1pf(expf(-x)) : log1pf(expf(x));
+}
+
 __device__ __forceinline__ float bf16_to_f32(cutlass::bfloat16_t x) {
     float result;
     asm("cvt.f32.bf16 %0, %1;\n" : "=f"(result) : "h"(x.storage));
